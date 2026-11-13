@@ -280,6 +280,14 @@ struct demux_internal {
     uint64_t bytes_per_second;
     int64_t next_cache_update;
 
+    // Appending-file handling: when EOF is reached but the underlying
+    // stream keeps growing, defer EOF and retry instead of blocking
+    // inside a stream read. All times in mp_time_ns() units.
+    bool appending;             // stream was observed growing past EOF
+    int64_t appending_size;     // last stream size seen (-1 = unknown)
+    int64_t eof_retry_time;     // next EOF retry (0 = none pending)
+    int64_t eof_retry_end;      // declare real EOF after this time
+
     // demux user state (user thread, somewhat similar to reader/decoder state)
     double last_playback_pts;   // last playback_pts from demux_update()
     bool force_metadata_update;
@@ -2435,23 +2443,38 @@ static bool read_packet(struct demux_internal *in)
     if (demux->desc->read_packet && !demux_read_interrupted(demux))
         eof = !demux->desc->read_packet(demux, &pkt);
 
+    // While unlocked, check whether an appending file grew.
+    int64_t new_size = -1;
+    if (eof && demux->stream)
+        new_size = stream_get_size(demux->stream);
+
     mp_mutex_lock(&in->lock);
     update_cache(in);
 
-    // Seek produced a packet or a declared EOF: re-enable EOF retries.
-    if (demux->stream &&
-        (pkt || (eof && !in->seeking)))
-    {
-        atomic_store(&demux->stream->abort_eof_retry, false);
-    }
-
     if (pkt) {
+        // Progress was made: the EOF wait budget restarts from here.
+        in->eof_retry_end = mp_time_ns() + MP_TIME_S_TO_NS(5);
         mp_assert(pkt->stream >= 0 && pkt->stream < in->num_streams);
         add_packet_locked(in->streams[pkt->stream], pkt);
     }
 
     if (!in->seeking) {
-        if (eof) {
+        if (eof && new_size > in->appending_size && new_size >= 0) {
+            // File grew: (re)arm appending mode with a fresh wait budget.
+            if (!in->appending)
+                MP_WARN(in, "File is apparently being appended to, will "
+                            "keep retrying with timeouts.\n");
+            in->appending = true;
+            in->appending_size = new_size;
+            in->eof_retry_end = mp_time_ns() + MP_TIME_S_TO_NS(5);
+        }
+
+        if (eof && in->appending && mp_time_ns() < in->eof_retry_end) {
+            // Transient EOF: wait for appended data instead of marking
+            // EOF. The wait is interruptible by seeks via in->wakeup.
+            in->eof_retry_time = mp_time_ns() + MP_TIME_MS_TO_NS(200);
+            in->reading = false;
+        } else if (eof) {
             for (int n = 0; n < in->num_streams; n++)
                 mark_stream_eof(in->streams[n]->ds);
             // If we had EOF previously, then don't wakeup (avoids wakeup loop)
@@ -2461,9 +2484,12 @@ static bool read_packet(struct demux_internal *in)
                 mp_cond_signal(&in->wakeup);
                 MP_VERBOSE(in, "EOF reached.\n");
             }
+            in->eof = true;
+            in->reading = false;
+        } else {
+            in->eof = false;
+            in->reading = true;
         }
-        in->eof = eof;
-        in->reading = !eof;
     }
     return true;
 }
@@ -2741,6 +2767,13 @@ static bool thread_work(struct demux_internal *in)
         execute_seek(in);
         return true;
     }
+    if (in->eof_retry_time) {
+        // Waiting for appended data; seeks above preempt this.
+        if (mp_time_ns() < in->eof_retry_time)
+            return false;
+        in->eof_retry_time = 0;
+        in->reading = true;
+    }
     if (read_packet(in))
         return true; // read_packet unlocked, so recheck conditions
     if (mp_time_ns() >= in->next_cache_update) {
@@ -2762,7 +2795,10 @@ static MP_THREAD_VOID demux_thread(void *pctx)
         if (thread_work(in))
             continue;
         mp_cond_signal(&in->wakeup);
-        mp_cond_timedwait_until(&in->wakeup, &in->lock, in->next_cache_update);
+        int64_t deadline = in->next_cache_update;
+        if (in->eof_retry_time)
+            deadline = MPMIN(deadline, in->eof_retry_time);
+        mp_cond_timedwait_until(&in->wakeup, &in->lock, deadline);
     }
 
     if (in->shutdown_async) {
@@ -3793,6 +3829,12 @@ struct demuxer *demux_open_url(const char *url,
     if (d) {
         talloc_steal(d->in, priv_cancel);
         mp_assert(d->cancel);
+
+        // Record baseline size for append detection; appending://
+        // pre-arms it without requiring observed growth.
+        d->in->appending_size = stream_get_size(s);
+        if (bstr_startswith0(bstr0(url), "appending://"))
+            d->in->appending = true;
     } else {
         params->demuxer_failed = true;
         if (!params->external_stream)
@@ -3958,14 +4000,15 @@ static struct demux_cached_range *find_cache_seek_range(struct demux_internal *i
             MP_VERBOSE(in, "cached range %d: %f <-> %f (bof=%d, eof=%d)\n",
                        n, r->seek_start, r->seek_end, r->is_bof, r->is_eof);
 
-            // For appending files, EOF is transient: don't let an
-            // EOF-marked range cover seek points past its data, so
-            // seeks to the end re-probe the file for appended data.
-            bool eof_covers = r->is_eof &&
-                !(in->d_thread->stream && in->d_thread->stream->appending);
+            // For appending files, EOF is transient: an EOF-marked range
+            // must not be a seek target at all, or the reader would
+            // replay to queue->is_eof and exit. Force a low-level seek
+            // so the file is re-probed for appended data.
+            if (r->is_eof && in->appending)
+                continue;
 
             if ((pts >= r->seek_start || r->is_bof) &&
-                (pts <= r->seek_end || eof_covers))
+                (pts <= r->seek_end || r->is_eof))
             {
                 MP_VERBOSE(in, "...using this range for in-cache seek.\n");
                 res = r;
@@ -4148,10 +4191,11 @@ static bool queue_seek(struct demux_internal *in, double seek_pts, int flags,
     } else {
         switch_to_fresh_cache_range(in);
 
-        // Don't let stream-level EOF retry loops (appending files) delay
-        // this seek or the first reads at the new position.
-        if (in->d_thread->stream)
-            atomic_store(&in->d_thread->stream->abort_eof_retry, true);
+        // A seek gives the file a fresh chance to have grown: re-arm
+        // the EOF retry budget so a post-seek EOF waits for appends
+        // instead of being declared instantly.
+        in->eof_retry_time = 0;
+        in->eof_retry_end = mp_time_ns() + MP_TIME_S_TO_NS(5);
 
         in->seeking = true;
         in->seek_flags = flags;
