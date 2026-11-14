@@ -2439,9 +2439,7 @@ static bool read_packet(struct demux_internal *in)
     update_cache(in);
 
     // Seek produced a packet or a declared EOF: re-enable EOF retries.
-    if (demux->stream &&
-        (pkt || (eof && !in->seeking)))
-    {
+    if (demux->stream && !in->seeking && (pkt || eof)) {
         atomic_store(&demux->stream->abort_eof_retry, false);
     }
 
