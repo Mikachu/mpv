@@ -760,7 +760,7 @@ local function add_single_video(json)
     set_http_headers(http_headers)
 
     msg.verbose("format selection: " .. format_info)
-    msg.log("info", "streamurl: " .. streamurl)
+    msg.debug("streamurl: " .. streamurl)
 
     msg.log("info", "")
     msg.log("info", json.description)
