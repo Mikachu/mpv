@@ -53,6 +53,7 @@ local tag_list = {
     ["track_number"]    = "track",
     ["uploader"]        = "uploader",
     ["channel_url"]     = "channel_url",
+    ["description"]     = "description",
 
     -- These tags are not displayed by default, but can be shown with
     -- --display-tags
@@ -65,7 +66,6 @@ local tag_list = {
     ["episode"]         = "ytdl_episode",
     ["is_live"]         = "ytdl_is_live",
     ["release_year"]    = "ytdl_release_year",
-    ["description"]     = "ytdl_description",
 }
 
 local safe_protos = Set {
@@ -761,8 +761,6 @@ local function add_single_video(json)
 
     msg.verbose("format selection: " .. format_info)
     msg.debug("streamurl: " .. streamurl)
-
-    msg.log("info", json.description)
 
     mp.set_property("stream-open-filename", streamurl:gsub("^data:", "data://", 1))
 
