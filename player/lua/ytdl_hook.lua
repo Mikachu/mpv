@@ -11,6 +11,7 @@ local o = {
     force_all_formats = true,
     thumbnails = "none",
     ytdl_path = "",
+    prefetch = true,
 }
 
 local ytdl = {
@@ -30,6 +31,7 @@ local metadata = {}
 local playlist_cookies = {}
 local playlist_metadata = {}
 local stream_delay = 0
+local json_cache = {}
 
 local function Set (t)
     local set = {}
@@ -125,6 +127,19 @@ local function exec(args)
         capture_stdout = true,
         capture_stderr = true,
     })
+end
+
+local function exec_async(args, callback)
+    mp.command_native_async({
+        _name = "subprocess",
+        args = args,
+        -- playback_only = false, -- this makes mpv freeze
+        capture_stdout = true,
+        capture_stderr = true,
+    }, function(success, result, error_string)
+        callback(result or {status = -1, stdout = "", stderr = "",
+                            error_string = error_string or "init"})
+    end)
 end
 
 -- return true if it was explicitly set on the command line
@@ -901,20 +916,11 @@ local function add_single_video(json)
     mp.set_property_native("file-local-options/stream-lavf-o", stream_opts)
 end
 
-local function run_ytdl_hook(url)
-    local start_time = os.clock()
-    stream_delay = 0
-
-    -- strip ytdl://
-    if url:find("ytdl://") == 1 then
-        url = url:sub(8)
-    end
-
+local function build_ytdl_command(url)
     local format = mp.get_property("options/ytdl-format")
     local raw_options = mp.get_property_native("options/ytdl-raw-options")
     local allsubs = true
-    local proxy = nil
-    local use_playlist = false
+    local opts = { proxy = nil, use_playlist = false }
 
     local command = {
         ytdl.path, "--no-warnings", "-J", "--flat-playlist",
@@ -949,9 +955,9 @@ local function run_ytdl_hook(url)
         if (param == "sub-lang" or param == "sub-langs" or param == "srt-lang") and (arg ~= "") then
             allsubs = false
         elseif param == "proxy" and arg ~= "" then
-            proxy = arg
+            opts.proxy = arg
         elseif param == "yes-playlist" then
-            use_playlist = true
+            opts.use_playlist = true
         end
     end
 
@@ -961,96 +967,108 @@ local function run_ytdl_hook(url)
     end
     table.insert(command, "--write-srt")
 
-    if not use_playlist then
+    if not opts.use_playlist then
         table.insert(command, "--no-playlist")
     end
     table.insert(command, "--")
     table.insert(command, url)
 
-    local result
+    return command, opts
+end
+
+-- Run a ytdl command, searching for a usable binary on first call.
+-- If callback is nil, runs synchronously and returns the result table.
+-- Otherwise runs asynchronously and invokes callback(result).
+local function ytdl_exec(command, callback)
+    local function run()
+        if callback then
+            exec_async(command, callback)
+            return nil
+        end
+        return exec(command)
+    end
+
     if ytdl.searched then
-        result = exec(command)
-    else
-        local separator = platform_is_windows() and ";" or ":"
-        if o.ytdl_path:match("[^" .. separator .. "]") then
-            ytdl.paths_to_search = {}
-            for path in o.ytdl_path:gmatch("[^" .. separator .. "]+") do
-                table.insert(ytdl.paths_to_search, path)
-            end
-        end
+        return run()
+    end
 
-        for _, path in pairs(ytdl.paths_to_search) do
-            -- search for youtube-dl in mpv's config dir
-            local exesuf = platform_is_windows() and not path:lower():match("%.exe$")
-                           and ".exe" or ""
-            local ytdl_cmd = mp.find_config_file(path .. exesuf)
-            if ytdl_cmd then
-                msg.verbose("Found youtube-dl at: " .. ytdl_cmd)
-                ytdl.path = ytdl_cmd
-                command[1] = ytdl.path
-                result = exec(command)
-                break
-            else
-                msg.verbose("No youtube-dl found with path " .. path .. exesuf ..
-                            " in config directories")
-                command[1] = path
-                result = exec(command)
-                if result.error_string == "init" then
-                    msg.verbose("youtube-dl with path " .. path ..
-                                " not found in PATH or not enough permissions")
-                else
-                    msg.verbose("Found youtube-dl with path " .. path .. " in PATH")
-                    ytdl.path = path
-                    break
-                end
-            end
+    local separator = platform_is_windows() and ";" or ":"
+    if o.ytdl_path:match("[^" .. separator .. "]") then
+        ytdl.paths_to_search = {}
+        for path in o.ytdl_path:gmatch("[^" .. separator .. "]+") do
+            table.insert(ytdl.paths_to_search, path)
         end
+    end
 
+    local function finish_search()
         ytdl.searched = true
-
         mp.set_property("user-data/mpv/ytdl/path", ytdl.path or "")
     end
 
-    if result.killed_by_us then
-        return
-    end
-
-    mp.set_property_native("user-data/mpv/ytdl/json-subprocess-result", result)
-
-    local json = result.stdout
-    local parse_err = nil
-
-    if result.status ~= 0 or json == "" then
-        json = nil
-    elseif json then
-        json, parse_err = utils.parse_json(json)
-    end
-
-    if json == nil then
-        msg.verbose("status:", result.status)
-        msg.verbose("reason:", result.error_string)
-        msg.verbose("stdout:", result.stdout)
-        msg.verbose("stderr:", result.stderr)
-
-        -- trim our stderr to avoid spurious newlines
-        local ytdl_err = result.stderr:gsub("^%s*(.-)%s*$", "%1")
-        msg.error(ytdl_err)
-        local err = "youtube-dl failed: "
-        if result.error_string and result.error_string == "init" then
-            err = err .. "not found or not enough permissions"
-        elseif parse_err then
-            err = err .. "failed to parse JSON data: " .. parse_err
-        else
-            err = err .. "unexpected error occurred"
+    local index = 0
+    local function try_next()
+        index = index + 1
+        local path = ytdl.paths_to_search[index]
+        if path == nil then
+            finish_search()
+            local result = {error_string = "init", status = -1,
+                            stdout = "", stderr = ""}
+            if callback then
+                callback(result)
+                return nil
+            end
+            return result
         end
-        msg.error(err)
-        return
+
+        -- search for youtube-dl in mpv's config dir
+        local exesuf = platform_is_windows() and not path:lower():match("%.exe$")
+                       and ".exe" or ""
+        local ytdl_cmd = mp.find_config_file(path .. exesuf)
+        if ytdl_cmd then
+            msg.verbose("Found youtube-dl at: " .. ytdl_cmd)
+            ytdl.path = ytdl_cmd
+            command[1] = ytdl.path
+            finish_search()
+            return run()
+        end
+
+        msg.verbose("No youtube-dl found with path " .. path .. exesuf ..
+                    " in config directories")
+        command[1] = path
+        if callback then
+            exec_async(command, function(result)
+                if result.error_string == "init" then
+                    msg.verbose("youtube-dl with path " .. path ..
+                                " not found in PATH or not enough permissions")
+                    try_next()
+                else
+                    msg.verbose("Found youtube-dl with path " .. path ..
+                                " in PATH")
+                    ytdl.path = path
+                    finish_search()
+                    callback(result)
+                end
+            end)
+            return nil
+        end
+
+        local result = exec(command)
+        if result.error_string == "init" then
+            msg.verbose("youtube-dl with path " .. path ..
+                        " not found in PATH or not enough permissions")
+            return try_next()
+        end
+        msg.verbose("Found youtube-dl with path " .. path .. " in PATH")
+        ytdl.path = path
+        finish_search()
+        return result
     end
 
-    msg.verbose("youtube-dl succeeded!")
-    msg.debug('ytdl parsing took '..os.clock()-start_time..' seconds')
+    return try_next()
+end
 
-    json["proxy"] = json["proxy"] or proxy
+local function ytdl_process_json(url, json, opts)
+    json["proxy"] = json["proxy"] or opts.proxy
 
     -- what did we get?
     if json["direct"] then
@@ -1188,7 +1206,7 @@ local function run_ytdl_hook(url)
 
             end
 
-            if use_playlist and
+            if opts.use_playlist and
                 not option_was_set("playlist-start") and playlist_index then
                 mp.set_property_number("playlist-start", playlist_index)
             end
@@ -1204,7 +1222,161 @@ local function run_ytdl_hook(url)
 
         add_single_video(json)
     end
+end
+
+local function should_resolve(url)
+    local force = url:find("^ytdl://") ~= nil
+    if not force and (not url:find("^https?://") or is_blacklisted(url)) then
+        return false
+    end
+    return true
+end
+
+local function strip_ytdl_prefix(url)
+    if url:find("ytdl://") == 1 then
+        return url:sub(8)
+    end
+    return url
+end
+
+local function run_ytdl_hook(url)
+    local start_time = os.clock()
+    stream_delay = 0
+
+    local orig_url = url
+    url = strip_ytdl_prefix(url)
+
+    local cached = json_cache[orig_url]
+    if cached and not cached.pending and cached.time
+        and os.time() - cached.time > 5 * 60 * 60 then
+        json_cache[orig_url] = nil
+        cached = nil
+    end
+    if cached then
+        if cached.pending then
+            -- leftover from a prefetch that was killed on track change;
+            -- treat it as a miss and fetch synchronously below
+            json_cache[orig_url] = nil
+        else
+            msg.verbose("Using prefetched json for " .. orig_url)
+            ytdl_process_json(url, cached.json, cached.opts)
+            return
+        end
+        return
+    end
+
+    local command, opts = build_ytdl_command(url)
+    local result = ytdl_exec(command)
+
+    if result.killed_by_us then
+        return
+    end
+
+    mp.set_property_native("user-data/mpv/ytdl/json-subprocess-result", result)
+
+    local json = result.stdout
+    local parse_err = nil
+
+    if result.status ~= 0 or json == "" then
+        json = nil
+    elseif json then
+        json, parse_err = utils.parse_json(json)
+    end
+
+    if json == nil then
+        msg.verbose("status:", result.status)
+        msg.verbose("reason:", result.error_string)
+        msg.verbose("stdout:", result.stdout)
+        msg.verbose("stderr:", result.stderr)
+
+        -- trim our stderr to avoid spurious newlines
+        local ytdl_err = result.stderr:gsub("^%s*(.-)%s*$", "%1")
+        msg.error(ytdl_err)
+        local err = "youtube-dl failed: "
+        if result.error_string and result.error_string == "init" then
+            err = err .. "not found or not enough permissions"
+        elseif parse_err then
+            err = err .. "failed to parse JSON data: " .. parse_err
+        else
+            err = err .. "unexpected error occurred"
+        end
+        msg.error(err)
+        return
+    end
+
+    json_cache[orig_url] = { json = json, opts = opts, time = os.time() }
+    msg.verbose("youtube-dl succeeded!")
+    msg.debug('ytdl parsing took '..os.clock()-start_time..' seconds')
+
+    ytdl_process_json(url, json, opts)
     msg.debug('script running time: '..os.clock()-start_time..' seconds')
+end
+
+-- Prefetch the yt-dlp JSON for the next playlist entry so the on_load
+-- hook doesn't have to run yt-dlp synchronously when it gets there.
+local function prefetch_next()
+    if not o.prefetch then
+        return
+    end
+    local playlist = mp.get_property_native("playlist", {})
+    local pos = mp.get_property_number("playlist-pos", -1)
+    -- playlist-pos is 0-based; playlist array is 1-based
+    local entry = playlist[pos + 2]
+    if not entry or not entry.filename then
+        return
+    end
+    local url = entry.filename
+
+    -- evict stale entries (resolved URLs expire)
+    local now = os.time()
+    for cached_url, cached in pairs(json_cache) do
+        if cached_url ~= url and not cached.pending
+            and cached.time and now - cached.time > 5 * 60 * 60 then
+            json_cache[cached_url] = nil
+        end
+    end
+
+    if json_cache[url] or not should_resolve(url) then
+        return
+    end
+
+    local stripped = strip_ytdl_prefix(url)
+    local command, opts = build_ytdl_command(stripped)
+    json_cache[url] = {pending = true}
+    msg.verbose("Prefetching ytdl json for " .. url)
+
+    ytdl_exec(command, function(result)
+        local cached = json_cache[url]
+        if cached == nil then
+            return
+        end
+
+        local json = nil
+        if result.status == 0 and result.stdout and result.stdout ~= "" then
+            json = utils.parse_json(result.stdout)
+        end
+
+        if json == nil then
+            msg.verbose("Prefetch failed for " .. url)
+            json_cache[url] = nil
+        else
+            cached.pending = false
+            cached.json = json
+            cached.opts = opts
+            cached.time = os.time()
+        end
+
+        -- a deferred on_load hook was waiting for this result
+        if cached.hook then
+            local waiting_hook = cached.hook
+            cached.hook = nil
+            if json ~= nil then
+                stream_delay = 0
+                ytdl_process_json(stripped, json, opts)
+            end
+            waiting_hook:cont()
+        end
+    end)
 end
 
 local function on_load_hook(load_fail, hook)
@@ -1214,10 +1386,10 @@ local function on_load_hook(load_fail, hook)
     if early == load_fail then
         return
     end
-    if not force and (not url:find("^https?://") or is_blacklisted(url)) then
+    if not should_resolve(url) then
         return
     end
-    run_ytdl_hook(url)
+    run_ytdl_hook(url, hook)
 
     -- defer loading until the formats become available
     if stream_delay > 0 then
@@ -1251,6 +1423,8 @@ mp.add_hook("on_preloaded", 10, function ()
         mp.set_property("metadata/by-key/" .. key, value)
     end
     metadata = {}
+
+    prefetch_next()
 end)
 
 mp.add_hook("on_after_end_file", 50, function ()
