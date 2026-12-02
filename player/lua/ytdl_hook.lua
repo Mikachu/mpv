@@ -1339,6 +1339,10 @@ local function prefetch_next()
     if json_cache[url] or not should_resolve(url) then
         return
     end
+    local force = url:find("^ytdl://") ~= nil
+    if not (force or o.try_ytdl_first or is_whitelisted(url)) then
+        return
+    end
 
     local stripped = strip_ytdl_prefix(url)
     local command, opts = build_ytdl_command(stripped)
@@ -1408,17 +1412,6 @@ local function prefetch_next()
                 end
             end
         end
-
-        -- a deferred on_load hook was waiting for this result
-        if cached.hook then
-            local waiting_hook = cached.hook
-            cached.hook = nil
-            if json ~= nil then
-                stream_delay = 0
-                ytdl_process_json(stripped, json, opts)
-            end
-            waiting_hook:cont()
-        end
     end)
 end
 
@@ -1432,7 +1425,7 @@ local function on_load_hook(load_fail, hook)
     if not should_resolve(url) then
         return
     end
-    run_ytdl_hook(url, hook)
+    run_ytdl_hook(url)
 
     -- defer loading until the formats become available
     if stream_delay > 0 then
