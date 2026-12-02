@@ -1064,7 +1064,7 @@ local function ytdl_exec(command, callback)
 end
 
 -- returns the URL string mpv will load for this playlist entry, or nil
-local function playlist_entry_url(entry, self_redirecting_url)
+local function playlist_entry_url(entry, self_redirecting_url, quiet)
     local site = entry.url
     if entry["webpage_url"] and not self_redirecting_url then
         site = entry["webpage_url"]
@@ -1072,11 +1072,15 @@ local function playlist_entry_url(entry, self_redirecting_url)
 
     -- links without protocol as returned by --flat-playlist
     if not site then
-        msg.error("Playlist entry does not have unique URL, can't add it.")
+        if not quiet then
+            msg.error("Playlist entry does not have unique URL, can't add it.")
+        end
         return nil
     elseif site:find("%c") then
         -- a line break would add entries to the playlist
-        msg.error("Playlist entry URL contains control characters, can't add it.")
+        if not quiet then
+            msg.error("Playlist entry URL contains control characters, can't add it.")
+        end
         return nil
     elseif not site:find("://") then
         -- youtube extractor provides only IDs,
@@ -1088,6 +1092,18 @@ local function playlist_entry_url(entry, self_redirecting_url)
         return site
     end
     return nil
+end
+
+-- 1-based index into json.entries of the entry mpv will start at
+local function playlist_start_index(url, json, opts)
+    if opts.use_playlist and not option_was_set("playlist-start") then
+        local idx = parse_yt_playlist(url, json)
+        return idx and idx + 1 or nil
+    end
+    if option_was_set("playlist-start") then
+        return math.max(0, mp.get_property_number("playlist-start", 0)) + 1
+    end
+    return 1
 end
 
 local function ytdl_process_json(url, json, opts)
@@ -1182,7 +1198,8 @@ local function ytdl_process_json(url, json, opts)
             msg.verbose("Playlist with single entry detected.")
             add_single_video(json.entries[1])
         else
-            local playlist_index = parse_yt_playlist(url, json)
+            local start_index = playlist_start_index(url, json, opts)
+            local playlist_index = start_index and start_index - 1
             local playlist = {"#EXTM3U"}
             for _, entry in pairs(json.entries) do
                 local title = entry.title
@@ -1213,6 +1230,7 @@ local function ytdl_process_json(url, json, opts)
             end
 
             mp.set_property("stream-open-filename", "memory://" .. table.concat(playlist, "\n"))
+            return true
         end
 
     else -- probably a video
@@ -1240,32 +1258,77 @@ local function strip_ytdl_prefix(url)
     return url
 end
 
+local CACHE_TTL = 5 * 60 * 60
+
+local function command_key(command)
+    -- skip command[1]: it's "" before the binary search, real path after
+    return table.concat(command, "\0", 2)
+end
+
+local function is_early(url)
+    return url:find("^ytdl://") ~= nil or o.try_ytdl_first or is_whitelisted(url)
+end
+
+local function should_prefetch(url)
+    return should_resolve(url) and is_early(url)
+end
+
+local MAX_ENTRIES = 50
+
+local function cache_get(url)
+    local e = json_cache[url]
+    if e and not e.pending and os.time() - e.time > CACHE_TTL then
+        json_cache[url] = nil
+        return nil
+    end
+    return e
+end
+
+local function cache_evict()
+    local now = os.time()
+    local live = {}
+    for u, e in pairs(json_cache) do
+        if not e.pending then
+            if now - e.time > CACHE_TTL then
+                json_cache[u] = nil
+            else
+                live[#live + 1] = {url = u, time = e.time}
+            end
+        end
+    end
+    if #live > MAX_ENTRIES then
+        table.sort(live, function(a, b) return a.time < b.time end)
+        for i = 1, #live - MAX_ENTRIES do
+            json_cache[live[i].url] = nil
+        end
+    end
+end
+
 local function run_ytdl_hook(url)
     local start_time = os.clock()
     stream_delay = 0
 
     local orig_url = url
     url = strip_ytdl_prefix(url)
+    local command, opts = build_ytdl_command(url)
 
-    local cached = json_cache[orig_url]
-    if cached and not cached.pending and cached.time
-        and os.time() - cached.time > 5 * 60 * 60 then
-        json_cache[orig_url] = nil
-        cached = nil
-    end
-    if cached then
-        if cached.pending then
-            -- leftover from a prefetch that was killed on track change;
-            -- treat it as a miss and fetch synchronously below
-            json_cache[orig_url] = nil
-        else
-            msg.verbose("Using prefetched json for " .. orig_url)
-            ytdl_process_json(url, cached.json, cached.opts)
+    local cached = cache_get(orig_url)
+    if cached and not cached.pending and cached.key == command_key(command) then
+        local json = utils.parse_json(cached.result.stdout)
+        if json then
+            msg.verbose("Using cached json for " .. orig_url)
+            mp.set_property_native("user-data/mpv/ytdl/json-subprocess-result",
+                                   cached.result)
+            if ytdl_process_json(url, json, cached.opts) then
+                json_cache[orig_url] = nil -- expanded playlist, can't hit again
+            end
             return
         end
     end
+    if cached then
+        json_cache[orig_url] = nil  -- pending, options changed, or unparsable
+    end
 
-    local command, opts = build_ytdl_command(url)
     local result = ytdl_exec(command)
 
     if result.killed_by_us then
@@ -1304,31 +1367,33 @@ local function run_ytdl_hook(url)
         return
     end
 
-    json_cache[orig_url] = { json = json, opts = opts, time = os.time() }
     msg.verbose("youtube-dl succeeded!")
     msg.debug('ytdl parsing took '..os.clock()-start_time..' seconds')
 
-    ytdl_process_json(url, json, opts)
+    if not ytdl_process_json(url, json, opts) then
+        json_cache[orig_url] = { key = command_key(command), opts = opts,
+                                 result = result, time = os.time() }
+        cache_evict()
+    end
     msg.debug('script running time: '..os.clock()-start_time..' seconds')
 end
 
 -- Prefetch the yt-dlp JSON for url into json_cache. If the result is a
--- playlist, also prefetch the entry mpv will start at. on_done, if
--- given, is called with the parsed json (or nil on failure).
-local function prefetch_url(url, on_done)
-    if json_cache[url] or not should_resolve(url) then
+-- playlist, also prefetch the entry mpv will start at.
+local function prefetch_url(url)
+    if cache_get(url) or not should_prefetch(url) then
         return
     end
 
     local stripped = strip_ytdl_prefix(url)
     local command, opts = build_ytdl_command(stripped)
-    json_cache[url] = {pending = true}
+    local entry = {pending = true, key = command_key(command)}
+    json_cache[url] = entry
     msg.verbose("Prefetching ytdl json for " .. url)
 
     ytdl_exec(command, function(result)
-        local cached = json_cache[url]
-        if cached == nil then
-            return
+        if json_cache[url] ~= entry then
+            return  -- consumed or replaced by a sync resolve
         end
 
         local json = nil
@@ -1340,10 +1405,11 @@ local function prefetch_url(url, on_done)
             msg.verbose("Prefetch failed for " .. url)
             json_cache[url] = nil
         else
-            cached.pending = false
-            cached.json = json
-            cached.opts = opts
-            cached.time = os.time()
+            entry.pending = false
+            entry.opts = opts
+            entry.result = result
+            entry.time = os.time()
+            cache_evict()
 
             -- if this was a playlist, prefetch the entry mpv will
             -- start at so it's resolved by the time mpv expands it
@@ -1355,25 +1421,19 @@ local function prefetch_url(url, on_done)
                     json.entries[1]["webpage_url"] == json["webpage_url"]
 
                 if not self_redirecting then
-                    local idx = (parse_yt_playlist(stripped, json) or 0) + 1
+                    local idx = playlist_start_index(stripped, json, opts) or 1
                     -- skip entries that don't produce a playable URL,
                     -- matching the m3u generation
-                    local entry_url = nil
                     for i = idx, #json.entries do
-                        entry_url = playlist_entry_url(json.entries[i], false)
+                        local entry_url =
+                            playlist_entry_url(json.entries[i], false, true)
                         if entry_url then
+                            prefetch_url(entry_url)
                             break
                         end
                     end
-                    if entry_url then
-                        prefetch_url(entry_url)
-                    end
                 end
             end
-        end
-
-        if on_done then
-            on_done(json)
         end
     end)
 end
@@ -1384,39 +1444,19 @@ local function prefetch_next()
     if not o.prefetch then
         return
     end
-    local playlist = mp.get_property_native("playlist", {})
     local pos = mp.get_property_number("playlist-pos", -1)
-    -- playlist-pos is 0-based; playlist array is 1-based
-    local entry = playlist[pos + 2]
-    if not entry or not entry.filename then
-        return
-    end
-    local url = entry.filename
-
-    -- evict stale entries (resolved URLs expire)
-    local now = os.time()
-    for cached_url, cached in pairs(json_cache) do
-        if cached_url ~= url and not cached.pending
-            and cached.time and now - cached.time > 5 * 60 * 60 then
-            json_cache[cached_url] = nil
-        end
-    end
-
-    if json_cache[url] or not should_resolve(url) then
-        return
-    end
-    local force = url:find("^ytdl://") ~= nil
-    if not (force or o.try_ytdl_first or is_whitelisted(url)) then
+    local url = mp.get_property("playlist/" .. (pos + 1) .. "/filename")
+    if not url then
         return
     end
 
+    cache_evict()
     prefetch_url(url)
 end
 
 local function on_load_hook(load_fail, hook)
     local url = mp.get_property("stream-open-filename", "")
-    local force = url:find("^ytdl://") ~= nil
-    local early = force or o.try_ytdl_first or is_whitelisted(url)
+    local early = is_early(url)
     if early == load_fail then
         return
     end
