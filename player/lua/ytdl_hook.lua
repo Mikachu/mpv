@@ -1063,6 +1063,33 @@ local function ytdl_exec(command, callback)
     return try_next()
 end
 
+-- returns the URL string mpv will load for this playlist entry, or nil
+local function playlist_entry_url(entry, self_redirecting_url)
+    local site = entry.url
+    if entry["webpage_url"] and not self_redirecting_url then
+        site = entry["webpage_url"]
+    end
+
+    -- links without protocol as returned by --flat-playlist
+    if not site then
+        msg.error("Playlist entry does not have unique URL, can't add it.")
+        return nil
+    elseif site:find("%c") then
+        -- a line break would add entries to the playlist
+        msg.error("Playlist entry URL contains control characters, can't add it.")
+        return nil
+    elseif not site:find("://") then
+        -- youtube extractor provides only IDs,
+        -- others come prefixed with the extractor name and ":"
+        local prefix = site:find(":") and "ytdl://" or
+            "https://youtu.be/"
+        return prefix .. site
+    elseif url_is_safe(site) then
+        return site
+    end
+    return nil
+end
+
 local function ytdl_process_json(url, json, opts)
     json["proxy"] = json["proxy"] or opts.proxy
 
@@ -1158,9 +1185,7 @@ local function ytdl_process_json(url, json, opts)
             local playlist_index = parse_yt_playlist(url, json)
             local playlist = {"#EXTM3U"}
             for _, entry in pairs(json.entries) do
-                local site = entry.url
                 local title = entry.title
-
                 --[[ some extractors will still return the full info for
                      all clips in the playlist and the URL will point
                      directly to the file in that case, which we don't
@@ -1168,27 +1193,7 @@ local function ytdl_process_json(url, json, opts)
                      we want, but only if we aren't going to trigger an
                      infinite loop
                 --]]
-                if entry["webpage_url"] and not self_redirecting_url then
-                    site = entry["webpage_url"]
-                end
-
-                local playlist_url = nil
-
-                -- links without protocol as returned by --flat-playlist
-                if not site then
-                    msg.error("Playlist entry does not have unique URL, can't add it.")
-                elseif site:find("%c") then
-                    -- a line break would add entries to the playlist
-                    msg.error("Playlist entry URL contains control characters, can't add it.")
-                elseif not site:find("://") then
-                    -- youtube extractor provides only IDs,
-                    -- others come prefixed with the extractor name and ":"
-                    local prefix = site:find(":") and "ytdl://" or
-                        "https://youtu.be/"
-                    playlist_url = prefix .. site
-                elseif url_is_safe(site) then
-                    playlist_url = site
-                end
+                local playlist_url = playlist_entry_url(entry, self_redirecting_url)
 
                 if playlist_url then
                     if title ~= nil then
@@ -1360,6 +1365,49 @@ local function prefetch_next()
             cached.json = json
             cached.opts = opts
             cached.time = os.time()
+
+            -- if this was a playlist, prefetch the first entry too so
+            -- it's resolved by the time mpv expands the playlist
+            if json._type == "playlist" and json.entries then
+                local self_redirecting =
+                    json.entries[1] and
+                    json.entries[1]["_type"] ~= "url_transparent" and
+                    json.entries[1]["webpage_url"] and
+                    json.entries[1]["webpage_url"] == json["webpage_url"]
+
+                if not self_redirecting then
+                    local idx = (parse_yt_playlist(stripped, json) or 0) + 1
+                    local entry = json.entries[idx]
+                    local entry_url = entry and
+                        playlist_entry_url(entry, false)
+                    if entry_url and should_resolve(entry_url)
+                        and not json_cache[entry_url] then
+                        local ecmd, eopts =
+                            build_ytdl_command(strip_ytdl_prefix(entry_url))
+                        json_cache[entry_url] = {pending = true}
+                        msg.verbose("Prefetching playlist entry " .. entry_url)
+                        ytdl_exec(ecmd, function(eresult)
+                            local ecached = json_cache[entry_url]
+                            if ecached == nil then
+                                return
+                            end
+                            local ejson = nil
+                            if eresult.status == 0 and eresult.stdout
+                                and eresult.stdout ~= "" then
+                                ejson = utils.parse_json(eresult.stdout)
+                            end
+                            if ejson == nil then
+                                json_cache[entry_url] = nil
+                            else
+                                ecached.pending = false
+                                ecached.json = ejson
+                                ecached.opts = eopts
+                                ecached.time = os.time()
+                            end
+                        end)
+                    end
+                end
+            end
         end
 
         -- a deferred on_load hook was waiting for this result
