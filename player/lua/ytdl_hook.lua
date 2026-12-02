@@ -1312,6 +1312,72 @@ local function run_ytdl_hook(url)
     msg.debug('script running time: '..os.clock()-start_time..' seconds')
 end
 
+-- Prefetch the yt-dlp JSON for url into json_cache. If the result is a
+-- playlist, also prefetch the entry mpv will start at. on_done, if
+-- given, is called with the parsed json (or nil on failure).
+local function prefetch_url(url, on_done)
+    if json_cache[url] or not should_resolve(url) then
+        return
+    end
+
+    local stripped = strip_ytdl_prefix(url)
+    local command, opts = build_ytdl_command(stripped)
+    json_cache[url] = {pending = true}
+    msg.verbose("Prefetching ytdl json for " .. url)
+
+    ytdl_exec(command, function(result)
+        local cached = json_cache[url]
+        if cached == nil then
+            return
+        end
+
+        local json = nil
+        if result.status == 0 and result.stdout and result.stdout ~= "" then
+            json = utils.parse_json(result.stdout)
+        end
+
+        if json == nil then
+            msg.verbose("Prefetch failed for " .. url)
+            json_cache[url] = nil
+        else
+            cached.pending = false
+            cached.json = json
+            cached.opts = opts
+            cached.time = os.time()
+
+            -- if this was a playlist, prefetch the entry mpv will
+            -- start at so it's resolved by the time mpv expands it
+            if (json._type == "playlist" or json._type == "multi_video")
+                and json.entries and json.entries[1] then
+                local self_redirecting =
+                    json.entries[1]["_type"] ~= "url_transparent" and
+                    json.entries[1]["webpage_url"] and
+                    json.entries[1]["webpage_url"] == json["webpage_url"]
+
+                if not self_redirecting then
+                    local idx = (parse_yt_playlist(stripped, json) or 0) + 1
+                    -- skip entries that don't produce a playable URL,
+                    -- matching the m3u generation
+                    local entry_url = nil
+                    for i = idx, #json.entries do
+                        entry_url = playlist_entry_url(json.entries[i], false)
+                        if entry_url then
+                            break
+                        end
+                    end
+                    if entry_url then
+                        prefetch_url(entry_url)
+                    end
+                end
+            end
+        end
+
+        if on_done then
+            on_done(json)
+        end
+    end)
+end
+
 -- Prefetch the yt-dlp JSON for the next playlist entry so the on_load
 -- hook doesn't have to run yt-dlp synchronously when it gets there.
 local function prefetch_next()
@@ -1344,75 +1410,7 @@ local function prefetch_next()
         return
     end
 
-    local stripped = strip_ytdl_prefix(url)
-    local command, opts = build_ytdl_command(stripped)
-    json_cache[url] = {pending = true}
-    msg.verbose("Prefetching ytdl json for " .. url)
-
-    ytdl_exec(command, function(result)
-        local cached = json_cache[url]
-        if cached == nil then
-            return
-        end
-
-        local json = nil
-        if result.status == 0 and result.stdout and result.stdout ~= "" then
-            json = utils.parse_json(result.stdout)
-        end
-
-        if json == nil then
-            msg.verbose("Prefetch failed for " .. url)
-            json_cache[url] = nil
-        else
-            cached.pending = false
-            cached.json = json
-            cached.opts = opts
-            cached.time = os.time()
-
-            -- if this was a playlist, prefetch the first entry too so
-            -- it's resolved by the time mpv expands the playlist
-            if json._type == "playlist" and json.entries then
-                local self_redirecting =
-                    json.entries[1] and
-                    json.entries[1]["_type"] ~= "url_transparent" and
-                    json.entries[1]["webpage_url"] and
-                    json.entries[1]["webpage_url"] == json["webpage_url"]
-
-                if not self_redirecting then
-                    local idx = (parse_yt_playlist(stripped, json) or 0) + 1
-                    local entry = json.entries[idx]
-                    local entry_url = entry and
-                        playlist_entry_url(entry, false)
-                    if entry_url and should_resolve(entry_url)
-                        and not json_cache[entry_url] then
-                        local ecmd, eopts =
-                            build_ytdl_command(strip_ytdl_prefix(entry_url))
-                        json_cache[entry_url] = {pending = true}
-                        msg.verbose("Prefetching playlist entry " .. entry_url)
-                        ytdl_exec(ecmd, function(eresult)
-                            local ecached = json_cache[entry_url]
-                            if ecached == nil then
-                                return
-                            end
-                            local ejson = nil
-                            if eresult.status == 0 and eresult.stdout
-                                and eresult.stdout ~= "" then
-                                ejson = utils.parse_json(eresult.stdout)
-                            end
-                            if ejson == nil then
-                                json_cache[entry_url] = nil
-                            else
-                                ecached.pending = false
-                                ecached.json = ejson
-                                ecached.opts = eopts
-                                ecached.time = os.time()
-                            end
-                        end)
-                    end
-                end
-            end
-        end
-    end)
+    prefetch_url(url)
 end
 
 local function on_load_hook(load_fail, hook)
