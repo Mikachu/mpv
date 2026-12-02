@@ -1263,7 +1263,6 @@ local function run_ytdl_hook(url)
             ytdl_process_json(url, cached.json, cached.opts)
             return
         end
-        return
     end
 
     local command, opts = build_ytdl_command(url)
